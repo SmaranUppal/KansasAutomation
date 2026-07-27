@@ -151,6 +151,25 @@ OUTPUT_FILE  = Path(__file__).parent / "kansas_cases.xlsx"
 SHEET_NAME   = "Cases"
 HEADERS      = ["Case Number", "Style", "Date Filed", "County"]
 
+# Window visibility (for running in the background beside a foreground scraper).
+# IMPORTANT: headless is NOT supported here — undetected-chromedriver needs a
+# REAL rendered window for Cloudflare Turnstile to pass. So --headless is
+# treated as --offscreen (a real window, just off the visible desktop).
+OFFSCREEN = False
+_args = sys.argv[1:]
+if "--offscreen" in _args:
+    OFFSCREEN = True
+if "--headless" in _args:
+    print("  ⚠  Kansas can't run headless (Turnstile would block it) — using off-screen instead.")
+    OFFSCREEN = True
+if "--visible" in _args:
+    OFFSCREEN = False
+if "--days" in _args:
+    try:
+        DAYS_BACK = int(_args[_args.index("--days") + 1])
+    except (ValueError, IndexError):
+        print("  ⚠  --days needs an integer; keeping default")
+
 # ═══════════════════════════════════════════════════════════════════════════════
 #  DATE HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -261,6 +280,39 @@ def append_to_excel(new_rows: list):
 #  BROWSER HELPERS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _detect_chrome_major():
+    """
+    Return the installed Chrome MAJOR version so we can hand it to
+    undetected-chromedriver (which otherwise may grab a newer driver than the
+    installed browser, causing a 'only supports Chrome version N' mismatch).
+
+    Order: explicit override env var -> Windows registry -> None (let uc guess).
+    """
+    override = os.environ.get("KANSAS_CHROME_MAJOR", "").strip()
+    if override.isdigit():
+        return int(override)
+
+    if sys.platform.startswith("win"):
+        try:
+            import winreg
+            candidates = [
+                (winreg.HKEY_CURRENT_USER,  r"Software\Google\Chrome\BLBeacon"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Google\Chrome\BLBeacon"),
+                (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Google\Chrome\BLBeacon"),
+            ]
+            for root, path in candidates:
+                try:
+                    with winreg.OpenKey(root, path) as k:
+                        ver, _ = winreg.QueryValueEx(k, "version")
+                        return int(str(ver).split(".")[0])
+                except FileNotFoundError:
+                    continue
+        except Exception:
+            pass
+
+    return None  # unknown — let undetected-chromedriver decide
+
+
 def make_driver() -> uc.Chrome:
     """
     Launch a real, undetected Chrome window.
@@ -270,9 +322,40 @@ def make_driver() -> uc.Chrome:
     opts = uc.ChromeOptions()
     # Do NOT add headless — a visible window passes Turnstile naturally
     opts.add_argument("--window-size=1280,900")
+    if OFFSCREEN:
+        # Real, rendered window (Turnstile still passes) but off the visible
+        # desktop so a foreground pyautogui scraper can't touch it.
+        opts.add_argument("--window-position=-2400,-2400")
     opts.add_argument("--disable-blink-features=AutomationControlled")
 
-    driver = uc.Chrome(options=opts, use_subprocess=True, version_main=149)
+    # Match undetected-chromedriver to the ACTUAL installed Chrome version.
+    # Auto-detecting here (rather than letting uc pick) avoids the common
+    # "This version of ChromeDriver only supports Chrome version N" mismatch,
+    # and auto-updates as Chrome updates. Override with KANSAS_CHROME_MAJOR.
+    uc_kwargs = {"options": opts, "use_subprocess": True}
+    major = _detect_chrome_major()
+    if major:
+        uc_kwargs["version_main"] = major
+        print(f"    (using ChromeDriver for Chrome major version {major})")
+
+    try:
+        driver = uc.Chrome(**uc_kwargs)
+    except Exception as e:
+        msg = str(e)
+        if "only supports Chrome version" in msg or "session not created" in msg:
+            hint = ("\nChromeDriver/Chrome version mismatch. Set KANSAS_CHROME_MAJOR "
+                    "to the major version at chrome://settings/help (e.g. 150) and "
+                    "re-run, e.g.:  set KANSAS_CHROME_MAJOR=150")
+        elif "404" in msg or "Not Found" in msg:
+            hint = "\nOutdated uc. Run:  pip install -U undetected-chromedriver"
+        else:
+            hint = ("\nMake sure Google Chrome is installed and up to date. On "
+                    "Python 3.14, a 3.11/3.12 environment is the most reliable.")
+        raise RuntimeError(
+            "undetected-chromedriver could not start." + hint +
+            f"\nOriginal error: {msg}"
+        ) from e
+
     driver.set_page_load_timeout(60)
     return driver
 
